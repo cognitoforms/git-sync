@@ -71,7 +71,8 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libappindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            xdg-utils
 
       # ── Node / pnpm ──────────────────────────────────────────────────────────
       - uses: pnpm/action-setup@v4
