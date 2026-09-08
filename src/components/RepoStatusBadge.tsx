@@ -9,6 +9,7 @@ export const ERROR_LABELS: Record<string, string> = {
 	conflict_branch: "Conflict branch",
 	config: "Config error",
 	state: "Bad repo state",
+	transient: "Busy, retrying",
 	unknown: "Sync error",
 };
 
@@ -17,7 +18,13 @@ interface Props {
 	className?: string;
 }
 
-const WARNING_CATEGORIES = new Set(["conflict", "conflict_branch"]);
+// "transient" means a sync was skipped because files were changing — nothing was left
+// half-applied and it retries on its own, so it doesn't warrant a red badge.
+const WARNING_CATEGORIES = new Set([
+	"conflict",
+	"conflict_branch",
+	"transient",
+]);
 
 function errorLevel(category: string): "warning" | "critical" {
 	return WARNING_CATEGORIES.has(category) ? "warning" : "critical";

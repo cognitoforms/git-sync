@@ -37,6 +37,24 @@ fn setup_git_user(dir: &Path) {
     run_git(dir, &["config", "user.email", "test@example.com"]);
 }
 
+/// Clone with line-ending translation disabled, so file contents on disk stay byte-identical
+/// to what the fixtures wrote regardless of the developer's global `core.autocrlf` (which on
+/// Windows would otherwise turn every `"…\n"` assertion into a `"…\r\n"` mismatch).
+fn clone_verbatim(parent: &Path, src: &str, dst: &str) {
+    run_git(
+        parent,
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            src,
+            dst,
+        ],
+    );
+}
+
 fn read_file(dir: &Path, name: &str) -> String {
     fs::read_to_string(dir.join(name)).unwrap()
 }
@@ -106,7 +124,7 @@ fn setup_direct_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
     // ── local1: initial commit A + "their" commit C ────────────────────────
-    run_git(tmp.path(), &["clone", "bare", "local1"]);
+    clone_verbatim(tmp.path(), "bare", "local1");
     setup_git_user(&local1);
     // Ensure we're on "main" even if system default is "master".
     run_git(&local1, &["symbolic-ref", "HEAD", "refs/heads/main"]);
@@ -117,7 +135,7 @@ fn setup_direct_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&local1, &["push", "origin", "HEAD:main"]);
 
     // ── local: clone (gets A), make "our" commit B (don't push) ───────────
-    run_git(tmp.path(), &["clone", "bare", "local"]);
+    clone_verbatim(tmp.path(), "bare", "local");
     setup_git_user(&local);
 
     fs::write(local.join("file.txt"), OURS_CONTENT).unwrap();
@@ -159,7 +177,7 @@ fn setup_fallback_branch(tmp: &TempDir) -> std::path::PathBuf {
     run_git(tmp.path(), &["init", "--bare", "bare"]);
     run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    run_git(tmp.path(), &["clone", "bare", "helper"]);
+    clone_verbatim(tmp.path(), "bare", "helper");
     setup_git_user(&helper);
     run_git(&helper, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
@@ -169,7 +187,7 @@ fn setup_fallback_branch(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&helper, &["push", "origin", "HEAD:main"]);
 
     // ── local: clone (gets A on main), create fallback branch + commit B ──
-    run_git(tmp.path(), &["clone", "bare", "local"]);
+    clone_verbatim(tmp.path(), "bare", "local");
     setup_git_user(&local);
 
     run_git(&local, &["checkout", "-b", FALLBACK_BRANCH]);
@@ -447,7 +465,7 @@ fn setup_direct_delete_modify_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(tmp.path(), &["init", "--bare", "bare_dm"]);
     run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    run_git(tmp.path(), &["clone", "bare_dm", "helper_dm"]);
+    clone_verbatim(tmp.path(), "bare_dm", "helper_dm");
     setup_git_user(&helper);
     run_git(&helper, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     fs::write(helper.join("file.txt"), BASE_CONTENT).unwrap();
@@ -455,7 +473,7 @@ fn setup_direct_delete_modify_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&helper, &["commit", "-m", "initial"]);
     run_git(&helper, &["push", "origin", "HEAD:main"]);
 
-    run_git(tmp.path(), &["clone", "bare_dm", "local_dm"]);
+    clone_verbatim(tmp.path(), "bare_dm", "local_dm");
     setup_git_user(&local);
     // Our side: delete the file.
     fs::remove_file(local.join("file.txt")).unwrap();
@@ -489,7 +507,7 @@ fn setup_direct_modify_delete_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(tmp.path(), &["init", "--bare", "bare_md"]);
     run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    run_git(tmp.path(), &["clone", "bare_md", "helper_md"]);
+    clone_verbatim(tmp.path(), "bare_md", "helper_md");
     setup_git_user(&helper);
     run_git(&helper, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     fs::write(helper.join("file.txt"), BASE_CONTENT).unwrap();
@@ -497,7 +515,7 @@ fn setup_direct_modify_delete_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&helper, &["commit", "-m", "initial"]);
     run_git(&helper, &["push", "origin", "HEAD:main"]);
 
-    run_git(tmp.path(), &["clone", "bare_md", "local_md"]);
+    clone_verbatim(tmp.path(), "bare_md", "local_md");
     setup_git_user(&local);
     // Our side: modify the file.
     fs::write(local.join("file.txt"), OURS_CONTENT).unwrap();
@@ -610,7 +628,7 @@ fn setup_rename_rename_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(tmp.path(), &["init", "--bare", "bare_rr"]);
     run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
-    run_git(tmp.path(), &["clone", "bare_rr", "helper_rr"]);
+    clone_verbatim(tmp.path(), "bare_rr", "helper_rr");
     setup_git_user(&helper);
     run_git(&helper, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     fs::write(helper.join("file.txt"), BASE_CONTENT).unwrap();
@@ -618,7 +636,7 @@ fn setup_rename_rename_conflict(tmp: &TempDir) -> std::path::PathBuf {
     run_git(&helper, &["commit", "-m", "initial"]);
     run_git(&helper, &["push", "origin", "HEAD:main"]);
 
-    run_git(tmp.path(), &["clone", "bare_rr", "local_rr"]);
+    clone_verbatim(tmp.path(), "bare_rr", "local_rr");
     setup_git_user(&local);
     run_git(&local, &["mv", "file.txt", "ours.txt"]);
     run_git(&local, &["commit", "-m", "rename to ours"]);

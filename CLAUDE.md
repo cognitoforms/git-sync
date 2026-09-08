@@ -23,8 +23,12 @@ pnpm exec tsc --noEmit
 ### Workspace
 
 ```bash
-# Tests (minimal coverage — only git-sync-lib has a placeholder test)
+# Tests (all in git-sync-lib: tests/merge.rs covers conflict resolution,
+# tests/rebase.rs covers the in-memory rebase / fast-forward safety invariants)
 cargo test
+
+# Just the sync-safety tests
+cargo test -p git-sync-lib --test rebase
 
 # Regenerate src/bindings.ts (tauri-specta) without starting the full app
 cargo test -p git-sync-tauri export_bindings

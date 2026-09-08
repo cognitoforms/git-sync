@@ -4,13 +4,33 @@ use serde::Serialize;
 #[derive(Serialize, Clone, Debug, specta::Type)]
 #[serde(tag = "category", rename_all = "snake_case")]
 pub enum SyncErrorPayload {
-    Auth { message: String },
-    Network { message: String },
-    Conflict { message: String },
-    ConflictBranch { branch: String, message: String },
-    Config { message: String },
-    State { message: String },
-    Unknown { message: String },
+    Auth {
+        message: String,
+    },
+    Network {
+        message: String,
+    },
+    Conflict {
+        message: String,
+    },
+    ConflictBranch {
+        branch: String,
+        message: String,
+    },
+    Config {
+        message: String,
+    },
+    State {
+        message: String,
+    },
+    /// A sync was skipped because the working tree was moving underneath it. Nothing was
+    /// left half-applied and the next cycle retries, so this is a warning, not an error.
+    Transient {
+        message: String,
+    },
+    Unknown {
+        message: String,
+    },
 }
 
 impl From<&SyncErrorSummary> for SyncErrorPayload {
@@ -32,6 +52,7 @@ impl From<&SyncErrorSummary> for SyncErrorPayload {
             }
             "config" => Self::Config { message: msg },
             "state" => Self::State { message: msg },
+            "transient" => Self::Transient { message: msg },
             _ => Self::Unknown { message: msg },
         }
     }

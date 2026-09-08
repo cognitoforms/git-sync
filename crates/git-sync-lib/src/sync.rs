@@ -4,15 +4,132 @@ use crate::error::{Result, SyncError};
 use chrono::Local;
 use git2::{BranchType, FileFavor, MergeOptions, Oid, Repository, Status, StatusOptions};
 use normalize_path::NormalizePath;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
+use transport::fallback_commit_identity;
 pub use transport::{CommandGitTransport, CommitOutcome, GitTransport};
 
 /// Prefix for fallback branches created by git-sync
 pub const FALLBACK_BRANCH_PREFIX: &str = "git-sync/";
+
+/// Everything a sync decision depends on, frozen as immutable object IDs.
+///
+/// Once a snapshot is taken, all planning is pure computation over the object database.
+/// Files changing on disk afterwards cannot change the outcome — they are caught by the
+/// re-snapshot check in [`RepositorySynchronizer::apply`], which reports
+/// [`SyncError::WorktreeBusy`] rather than applying a stale plan.
+#[derive(Debug, Clone)]
+struct SyncSnapshot {
+    /// The branch HEAD pointed at when the snapshot was taken.
+    branch: String,
+
+    /// Commit HEAD pointed at.
+    head_oid: Oid,
+
+    /// `head_oid`'s tree.
+    head_tree: Oid,
+
+    /// The upstream tracking commit, if the branch has one.
+    upstream_oid: Option<Oid>,
+
+    /// Tree of the working tree as it was on disk, per `sync_new_files`.
+    /// Equal to `head_tree` when there is nothing uncommitted to carry across.
+    work_tree: Oid,
+}
+
+impl SyncSnapshot {
+    /// Whether the working tree holds content that is not in `head_oid` and so has to be
+    /// carried across any ref move.
+    fn has_local_changes(&self) -> bool {
+        self.work_tree != self.head_tree
+    }
+
+    /// The same snapshot, but replaying onto `oid` instead of the branch's own upstream.
+    ///
+    /// Used when returning from a conflict branch, where the commit to replay onto is the
+    /// target branch rather than the fallback branch's upstream.
+    fn with_upstream(mut self, oid: Oid) -> Self {
+        self.upstream_oid = Some(oid);
+        self
+    }
+}
+
+/// A record of the paths git-sync itself wrote to the working tree, and when.
+///
+/// The file watcher's `EventFilter` drops `.git` paths but not working-tree files, so
+/// without this every checkout generates an event burst that queues another sync, which
+/// checks out again. Sharing this log with the watcher lets it recognize its own tail.
+#[derive(Debug, Clone, Default)]
+pub struct SelfWriteLog {
+    inner: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+}
+
+impl SelfWriteLog {
+    /// Note that git-sync just wrote `paths`.
+    ///
+    /// Each path carries its own timestamp: recording a new batch must not extend the
+    /// suppression window of paths written by an earlier one, or a real user edit to a
+    /// file git-sync touched long ago would be dropped for as long as syncing continues.
+    pub fn record(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let Ok(mut guard) = self.inner.lock() else {
+            // A poisoned lock only costs us watcher suppression, which is an optimization.
+            return;
+        };
+
+        let now = Instant::now();
+        for path in paths {
+            guard.insert(path, now);
+        }
+
+        // Drop entries that can no longer suppress anything, so continuous syncing does
+        // not grow the map without bound.
+        guard.retain(|_, at| now.duration_since(*at) < Self::MAX_WINDOW);
+    }
+
+    /// Whether `path` was written by git-sync itself within `window`.
+    pub fn wrote_recently(&self, path: &Path, window: Duration) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+
+        guard
+            .get(path)
+            .is_some_and(|at| at.elapsed() <= window.min(Self::MAX_WINDOW))
+    }
+
+    /// Upper bound on how long a record is kept, independent of the caller's window. Keeps
+    /// a stale record from suppressing a real edit to the same file much later.
+    const MAX_WINDOW: Duration = Duration::from_secs(30);
+}
+
+/// The result of planning a rebase entirely in memory. No refs have moved and the working
+/// tree has not been touched; the caller decides what to do with the outcome.
+#[derive(Debug)]
+enum RebaseOutcome {
+    /// Nothing to replay.
+    UpToDate,
+
+    /// The replay succeeded; `new_head` is the rebased tip, not yet referenced by anything.
+    Rebased { new_head: Oid },
+
+    /// The replay hit a conflict. `paths` lists the conflicted files.
+    Conflicted { paths: Vec<String> },
+
+    /// The range cannot be replayed at all, independently of any conflict — currently only
+    /// when it contains a merge commit, which an in-memory rebase cannot handle.
+    ///
+    /// Kept distinct from [`RebaseOutcome::Conflicted`] because the conflict-branch fallback
+    /// cannot help here: the same unreplayable range blocks the return to the target branch
+    /// on every later cycle, so taking it would strand the repository on the fallback branch.
+    Unsupported { reason: String },
+}
 
 /// Configuration for the synchronizer
 #[derive(Debug, Clone)]
@@ -175,6 +292,8 @@ pub struct RepositorySynchronizer {
     _repo_path: PathBuf,
     fallback_state: FallbackState,
     transport: Arc<dyn GitTransport>,
+    /// Shared with the file watcher so our own checkouts don't queue further syncs.
+    self_writes: SelfWriteLog,
 }
 
 impl RepositorySynchronizer {
@@ -200,6 +319,7 @@ impl RepositorySynchronizer {
             _repo_path: repo_path,
             fallback_state: FallbackState::default(),
             transport,
+            self_writes: SelfWriteLog::default(),
         })
     }
 
@@ -241,7 +361,32 @@ impl RepositorySynchronizer {
             _repo_path: repo_path,
             fallback_state: FallbackState::default(),
             transport,
+            self_writes: SelfWriteLog::default(),
         })
+    }
+
+    /// A handle to the log of paths this synchronizer writes itself.
+    ///
+    /// Hand this to the file watcher so it can ignore the events our own checkouts produce.
+    pub fn self_write_log(&self) -> SelfWriteLog {
+        self.self_writes.clone()
+    }
+
+    /// Report self-writes into an existing log rather than a private one.
+    ///
+    /// Needed because a synchronizer is created fresh for each sync cycle, while the watcher
+    /// consuming the log outlives all of them.
+    pub fn with_self_write_log(mut self, log: SelfWriteLog) -> Self {
+        self.self_writes = log;
+        self
+    }
+
+    /// Note the paths a checkout just wrote, so the watcher can ignore them.
+    fn record_self_writes(&self, paths: &[PathBuf]) {
+        if !paths.is_empty() {
+            debug!("Writing {} path(s) to the working tree", paths.len());
+        }
+        self.self_writes.record(paths.iter().cloned());
     }
 
     /// Get the current repository state
@@ -412,13 +557,11 @@ impl RepositorySynchronizer {
         }
     }
 
-    /// Auto-commit local changes
-    pub fn auto_commit(&self) -> Result<()> {
-        info!("Auto-committing local changes");
-
-        // Stage changes
-        let mut index = self.repo.index()?;
-
+    /// Stage every syncable change into `index`, honoring `sync_new_files`.
+    ///
+    /// This only mutates the passed index; whether that index is ever persisted to
+    /// `.git/index` is the caller's decision.
+    fn stage_all_into(&self, index: &mut git2::Index) -> Result<()> {
         if self.config.sync_new_files {
             // Add all changes including new files
             //
@@ -463,7 +606,54 @@ impl RepositorySynchronizer {
             index.update_all(["*"].iter(), None)?;
         }
 
-        index.write()?;
+        Ok(())
+    }
+
+    /// Hash the current working tree into the object database and return its tree OID.
+    ///
+    /// This deliberately never calls `index.write()`, so `.git/index` is untouched and no
+    /// `index.lock` is taken — the user's own git commands and their editor's git
+    /// integration can run concurrently. The in-process index is re-read from disk
+    /// afterwards to discard our staging mutations.
+    ///
+    /// The returned tree is an immutable snapshot: everything downstream of it is computed
+    /// from OIDs, so files changing on disk afterwards cannot affect the result.
+    fn snapshot_worktree(&self) -> Result<Oid> {
+        let mut index = self.repo.index()?;
+        // Start from exactly what is on disk, not from whatever this handle last held.
+        index.read(true)?;
+
+        let tree = self
+            .stage_all_into(&mut index)
+            .and_then(|()| index.write_tree().map_err(SyncError::from));
+
+        // Always restore the index from disk, even if staging failed. libgit2 hands out the
+        // same cached index object for every `repo.index()` call, so leaving our scratch
+        // staging in place would leak into anything else in this process that reads or
+        // writes the index.
+        let restored = index.read(true);
+
+        let tree = tree?;
+        restored?;
+
+        Ok(tree)
+    }
+
+    /// Build a signature for commits we create ourselves, falling back to a synthesized
+    /// identity when the repository/global config has no `user.name`/`user.email` (the
+    /// same fallback the CLI commit path uses, so both agree).
+    fn commit_signature(&self) -> Result<git2::Signature<'static>> {
+        if let Ok(sig) = self.repo.signature() {
+            return Ok(sig.to_owned());
+        }
+
+        let (name, email) = fallback_commit_identity();
+        Ok(git2::Signature::now(&name, &email)?)
+    }
+
+    /// Auto-commit local changes
+    pub fn auto_commit(&self) -> Result<()> {
+        info!("Auto-committing local changes");
 
         // Prepare commit message
         let message = if let Some(ref msg) = self.config.commit_message {
@@ -480,10 +670,24 @@ impl RepositorySynchronizer {
             )
         };
 
-        match self
-            .transport
-            .commit(&self._repo_path, &message, self.config.skip_hooks)?
-        {
+        // The CLI path is only needed when hooks have to run: it shells out to `git commit`,
+        // which takes `.git/index.lock`. Inside the sync critical section that contends with
+        // the user's own git commands, so it is avoided whenever hooks cannot observe it.
+        let outcome = if self.commit_hooks_present() {
+            debug!("Commit hooks present; committing via the git CLI so they run");
+            // `git commit` is invoked with neither `-a` nor a pathspec, so it commits
+            // exactly what is staged. Stage first, using the same rules as the in-memory
+            // path — in particular honouring `sync_new_files`, which `commit -a`/`add -A`
+            // would not. Without this the index is whatever the user left behind and the
+            // commit silently captures none of their edits.
+            self.stage_all_to_disk()?;
+            self.transport
+                .commit(&self._repo_path, &message, self.config.skip_hooks)?
+        } else {
+            self.commit_in_memory(&message)?
+        };
+
+        match outcome {
             CommitOutcome::Created => info!("Created auto-commit: {}", message),
             CommitOutcome::NoChanges => {
                 debug!("No changes to commit");
@@ -491,6 +695,129 @@ impl RepositorySynchronizer {
         }
 
         Ok(())
+    }
+
+    /// Whether this repository has a hook that a commit would need to run.
+    ///
+    /// Only these two affect committing; the rest (`pre-push`, `post-commit`, …) either run
+    /// elsewhere or cannot influence the result. `skip_hooks` means we pass `--no-verify`
+    /// anyway, so there is nothing to preserve.
+    fn commit_hooks_present(&self) -> bool {
+        if self.config.skip_hooks {
+            return false;
+        }
+
+        let hooks = self.repo.path().join("hooks");
+        ["pre-commit", "commit-msg"]
+            .iter()
+            .any(|h| hooks.join(h).is_file())
+    }
+
+    /// Stage the working tree into `.git/index` and persist it, so a subsequent
+    /// `git commit` (the hook path) commits the same content the in-memory path would.
+    ///
+    /// Unlike [`Self::snapshot_worktree`] this deliberately does write the index, because
+    /// the CLI has no other way to see what we want committed.
+    fn stage_all_to_disk(&self) -> Result<()> {
+        let mut index = self.repo.index()?;
+        // Start from exactly what is on disk, not from whatever this handle last held.
+        index.read(true)?;
+
+        if let Err(e) = self.stage_all_into(&mut index) {
+            // Leave the on-disk index alone rather than persisting a half-staged one.
+            let _ = index.read(true);
+            return Err(e);
+        }
+
+        index.write()?;
+        Ok(())
+    }
+
+    /// Commit the working tree without going through the git CLI.
+    ///
+    /// All the expensive work (hashing the working tree, writing the tree and commit
+    /// objects) happens against the object database with no lock held. `.git/index` is
+    /// written exactly once at the end, to the tree we just committed, rather than being
+    /// rebuilt from a full working-tree rescan under `index.lock` the way `git commit` does
+    /// it. A merge commit is produced when `MERGE_HEAD` is present, matching `git commit`.
+    fn commit_in_memory(&self, message: &str) -> Result<CommitOutcome> {
+        let mut index = self.repo.index()?;
+        index.read(true)?;
+
+        let staged = self
+            .stage_all_into(&mut index)
+            .and_then(|()| index.write_tree().map_err(SyncError::from));
+
+        let tree_oid = match staged {
+            Ok(oid) => oid,
+            Err(e) => {
+                // Leave the in-process index as it is on disk rather than half-staged.
+                let _ = index.read(true);
+                return Err(e);
+            }
+        };
+
+        let head = self.repo.head()?;
+        let head_commit = head.peel_to_commit()?;
+        let merge_heads = self.merge_head_commits()?;
+
+        // An empty commit is only pointless when it is not a merge — a merge commit with no
+        // tree change is still meaningful, because it records the second parent.
+        let outcome = if merge_heads.is_empty() && tree_oid == head_commit.tree_id() {
+            CommitOutcome::NoChanges
+        } else {
+            let tree = self.repo.find_tree(tree_oid)?;
+            let sig = self.commit_signature()?;
+
+            let mut parents: Vec<&git2::Commit> = vec![&head_commit];
+            parents.extend(merge_heads.iter());
+
+            let refname = format!("refs/heads/{}", self.get_current_branch()?);
+            let commit_oid =
+                self.repo
+                    .commit(Some(&refname), &sig, &sig, message, &tree, &parents)?;
+
+            debug!("Created commit {} in memory", commit_oid);
+            CommitOutcome::Created
+        };
+
+        // Persist the index so it agrees with the commit we just made. Without this the
+        // index would still describe the old HEAD tree, and `git status` would show our own
+        // commit as both a staged reversal and an unstaged change. Writing it in the
+        // `NoChanges` case too reconciles an index left stale by an earlier failure.
+        //
+        // This is not destroying a staging area worth keeping: auto-commit commits the whole
+        // working tree, so afterwards "index matches HEAD" is the only honest state.
+        if let Err(e) = index.write() {
+            // The commit itself succeeded, so don't fail the sync over a cosmetic
+            // disagreement that the next cycle will fix.
+            warn!(
+                "Committed successfully but could not update the index: {}",
+                e
+            );
+        }
+
+        Ok(outcome)
+    }
+
+    /// The commits listed in `MERGE_HEAD`, i.e. the extra parents a commit made right now
+    /// would pick up. Empty when no merge is in progress.
+    fn merge_head_commits(&self) -> Result<Vec<git2::Commit<'_>>> {
+        let merge_head = self.repo.path().join("MERGE_HEAD");
+        if !merge_head.is_file() {
+            return Ok(Vec::new());
+        }
+
+        let contents = fs::read_to_string(&merge_head)?;
+        let mut commits = Vec::new();
+        for line in contents.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let oid = Oid::from_str(line).map_err(|e| {
+                SyncError::Other(format!("Invalid OID in MERGE_HEAD ({}): {}", line, e))
+            })?;
+            commits.push(self.repo.find_commit(oid)?);
+        }
+
+        Ok(commits)
     }
 
     /// Fetch a specific branch from remote
@@ -549,32 +876,350 @@ impl RepositorySynchronizer {
         Ok(())
     }
 
+    /// Freeze everything a sync decision depends on into object IDs.
+    ///
+    /// This is the only point at which the working tree is read for planning purposes.
+    /// Everything downstream operates on the returned OIDs.
+    fn snapshot(&self) -> Result<SyncSnapshot> {
+        let branch = self.get_current_branch()?;
+        let head = self.repo.head()?;
+        let head_commit = head.peel_to_commit()?;
+        let head_oid = head_commit.id();
+        let head_tree = head_commit.tree_id();
+
+        let upstream_oid = self
+            .repo
+            .find_branch(&branch, BranchType::Local)
+            .and_then(|b| b.upstream())
+            .ok()
+            .and_then(|u| u.get().target());
+
+        let work_tree = self.snapshot_worktree()?;
+
+        Ok(SyncSnapshot {
+            branch,
+            head_oid,
+            head_tree,
+            upstream_oid,
+            work_tree,
+        })
+    }
+
+    /// Whether any commit in `upstream..head` is a merge commit.
+    ///
+    /// An in-memory rebase cannot replay merge commits — libgit2's `rebase_next_inmemory`
+    /// hard-errors with "cannot rebase a merge commit" partway through the replay. Checking
+    /// up front lets us take the fallback path cleanly instead.
+    fn replay_range_has_merge_commit(&self, snap: &SyncSnapshot) -> Result<bool> {
+        let Some(upstream_oid) = snap.upstream_oid else {
+            return Ok(false);
+        };
+
+        let mut walk = self.repo.revwalk()?;
+        walk.push(snap.head_oid)?;
+        walk.hide(upstream_oid)?;
+
+        for oid in walk {
+            let commit = self.repo.find_commit(oid?)?;
+            if commit.parent_count() > 1 {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Replay `upstream..head` onto the upstream tip entirely in memory.
+    ///
+    /// Nothing outside the object database is written: no `.git/rebase-merge/` state, no
+    /// detached HEAD, no checkouts. `RebaseOptions::inmemory` also makes libgit2 skip its
+    /// "working tree must be clean" and "no rebase in progress" preconditions, so this is
+    /// safe to run while the user is editing files.
+    ///
+    /// Because there is no on-disk state, dropping the rebase on any error — including a
+    /// panic — is complete cleanup. There is deliberately no `abort()` or `finish()` call:
+    /// `git_rebase_finish` is a no-op for in-memory rebases and moves no reference, so the
+    /// branch is moved by [`Self::apply`] instead.
+    fn plan_rebase(&self, snap: &SyncSnapshot) -> Result<RebaseOutcome> {
+        let Some(upstream_oid) = snap.upstream_oid else {
+            return Ok(RebaseOutcome::UpToDate);
+        };
+
+        if upstream_oid == snap.head_oid {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+
+        // Bail before starting rather than failing mid-replay.
+        if self.replay_range_has_merge_commit(snap)? {
+            warn!("Replay range contains a merge commit; cannot rebase in memory");
+            return Ok(RebaseOutcome::Unsupported {
+                reason: "Local history contains a merge commit, which git-sync cannot replay onto the remote branch. Rebase or push manually to continue."
+                    .to_string(),
+            });
+        }
+
+        let local_annotated = self.repo.find_annotated_commit(snap.head_oid)?;
+        let upstream_annotated = self.repo.find_annotated_commit(upstream_oid)?;
+
+        let mut opts = git2::RebaseOptions::new();
+        opts.inmemory(true);
+
+        let mut rebase = self.repo.rebase(
+            Some(&local_annotated),
+            Some(&upstream_annotated),
+            None,
+            Some(&mut opts),
+        )?;
+
+        let sig = self.commit_signature()?;
+        let mut new_head = upstream_oid;
+
+        while let Some(operation) = rebase.next() {
+            operation?;
+
+            // For an in-memory rebase the merge result lands here, not in `.git/index`.
+            // A conflict does not make `next()` fail, so it has to be checked explicitly.
+            let conflicts = {
+                let index = rebase.inmemory_index()?;
+                if index.has_conflicts() {
+                    Some(Self::collect_conflict_paths(&index)?)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(paths) = conflicts {
+                warn!("Conflicts detected during in-memory rebase: {:?}", paths);
+                return Ok(RebaseOutcome::Conflicted { paths });
+            }
+
+            match rebase.commit(None, &sig, None) {
+                Ok(oid) => new_head = oid,
+                // The replayed commit is empty — its content already landed upstream, which
+                // happens routinely when an auto-commit is pushed from another machine.
+                // libgit2 reports GIT_EAPPLIED and leaves its internal `last_commit`
+                // untouched, so skipping the operation is correct and `new_head` stays put.
+                Err(e) if e.code() == git2::ErrorCode::Applied => {
+                    debug!("Skipping commit that became empty after rebase");
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        Ok(RebaseOutcome::Rebased { new_head })
+    }
+
+    /// Collect the paths of every conflicted entry in `index`.
+    fn collect_conflict_paths(index: &git2::Index) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        for conflict in index.conflicts()? {
+            let path = Self::conflict_entry_path(conflict?);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Move `snap.branch` to `new_head` and bring the working tree to match, carrying any
+    /// uncommitted local content across.
+    ///
+    /// This is the only place in a sync cycle that writes to the working tree. It either
+    /// applies completely or leaves the working tree and the branch ref exactly as they
+    /// were:
+    ///
+    /// - If the working tree changed since `snap` was taken, nothing is applied and
+    ///   [`SyncError::WorktreeBusy`] is returned so the caller can re-plan against the new
+    ///   content.
+    /// - The checkout is `safe()`, never `force()`, so libgit2 runs a full conflict-detection
+    ///   pass and refuses to write rather than silently overwriting an edit.
+    /// - The branch ref moves *last*, only once the working tree already matches it.
+    ///
+    /// Returns the paths written, for suppressing the file-watcher events this causes.
+    fn apply(&self, snap: &SyncSnapshot, new_head: Oid) -> Result<()> {
+        self.apply_to_branch(snap, &snap.branch, new_head)
+    }
+
+    /// [`Self::apply`], but moving `branch` rather than the branch the snapshot was taken on.
+    ///
+    /// The caller is responsible for pointing HEAD at `branch` afterwards when it differs
+    /// from the current one — done in that order so the working tree already matches the
+    /// branch by the time HEAD arrives at it.
+    fn apply_to_branch(&self, snap: &SyncSnapshot, branch: &str, new_head: Oid) -> Result<()> {
+        // 1. Optimistic concurrency: if anything on disk changed while we were planning,
+        //    the plan is stale. Bail before touching a single file.
+        let current_work_tree = self.snapshot_worktree()?;
+        if current_work_tree != snap.work_tree {
+            debug!("Working tree changed while planning; discarding plan");
+            return Err(SyncError::WorktreeBusy);
+        }
+
+        let new_commit = self.repo.find_commit(new_head)?;
+        let new_tree = new_commit.tree()?;
+
+        // 2. Decide what tree to put on disk. Normally the working tree is fully committed
+        //    and the answer is just the new commit's tree. When it carries content we chose
+        //    not to commit (`sync_new_files = false`, or files excluded by gitignore rules),
+        //    fold those edits across the ref move with a three-way merge in memory.
+        let mut merged_index = if snap.has_local_changes() {
+            let ancestor = self.repo.find_tree(snap.head_tree)?;
+            let theirs = self.repo.find_tree(snap.work_tree)?;
+
+            let mut merge_opts = MergeOptions::new();
+            merge_opts.file_favor(FileFavor::Normal);
+
+            let index = self
+                .repo
+                .merge_trees(&ancestor, &new_tree, &theirs, Some(&merge_opts))?;
+
+            if index.has_conflicts() {
+                let paths = Self::collect_conflict_paths(&index)?;
+                warn!(
+                    "Uncommitted local changes conflict with incoming changes: {:?}",
+                    paths
+                );
+                return Err(SyncError::ManualInterventionRequired {
+                    reason: format!(
+                        "Uncommitted local changes conflict with incoming changes in: {}",
+                        paths.join(", ")
+                    ),
+                });
+            }
+
+            Some(index)
+        } else {
+            None
+        };
+
+        // Paths we are about to write, computed before the checkout so we can hand them to
+        // the watcher regardless of how the checkout reshuffles things.
+        let written = self.paths_between(snap.head_tree, &mut merged_index, &new_tree)?;
+
+        // Tell the watcher before writing anything, not after. It filters events
+        // synchronously as they arrive, so a checkout long enough to deliver events while
+        // it is still running would otherwise queue another sync off its own early writes.
+        // Recording paths a failed checkout never wrote is harmless: no event arrives for
+        // an unchanged file, and the record expires on its own.
+        self.record_self_writes(&written);
+
+        // 3. Check out. `safe()` means libgit2 verifies every target path first and writes
+        //    nothing if any of them would lose data, which turns a race into a retry
+        //    instead of into a silently clobbered file.
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.safe().recreate_missing(true).update_index(true);
+
+        // Collect the paths libgit2 refused to overwrite, so a permanent collision can name
+        // the offending file instead of reporting a bare "busy".
+        let blocked: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let blocked_cb = Rc::clone(&blocked);
+        checkout
+            .notify_on(git2::CheckoutNotificationType::CONFLICT)
+            .notify(move |_why, path, _base, _target, _work| {
+                if let Some(path) = path {
+                    blocked_cb.borrow_mut().push(path.display().to_string());
+                }
+                true
+            });
+
+        let checkout_result = match merged_index.as_mut() {
+            Some(index) => self.repo.checkout_index(Some(index), Some(&mut checkout)),
+            None => self
+                .repo
+                .checkout_tree(new_tree.as_object(), Some(&mut checkout)),
+        };
+
+        if let Err(e) = checkout_result {
+            if e.code() == git2::ErrorCode::Conflict {
+                // Two very different situations produce the same error code. Tell them apart
+                // by re-reading the working tree: if it still hashes to what we planned
+                // against, nothing moved underneath us and retrying will fail identically.
+                let unchanged = self
+                    .snapshot_worktree()
+                    .is_ok_and(|current| current == snap.work_tree);
+
+                if unchanged {
+                    let paths = blocked.borrow();
+                    warn!(
+                        "Checkout blocked by untracked working-tree files: {:?}",
+                        paths
+                    );
+                    return Err(SyncError::ManualInterventionRequired {
+                        reason: if paths.is_empty() {
+                            "Incoming changes cannot be applied without overwriting untracked files. Move or remove them to continue."
+                                .to_string()
+                        } else {
+                            format!(
+                                "Incoming changes would overwrite untracked files: {}. Move or remove them to continue.",
+                                paths.join(", ")
+                            )
+                        },
+                    });
+                }
+
+                // A file really did change between the snapshot check and the checkout.
+                // Nothing was written; treat it as a retry, not a failure.
+                debug!("Checkout raced a working-tree edit; nothing applied: {}", e);
+                return Err(SyncError::WorktreeBusy);
+            }
+            return Err(e.into());
+        }
+
+        // 4. Only now move the branch. If we die between the checkout and here, the working
+        //    tree simply looks like it has staged changes — never like a conflicted or
+        //    half-rebased repository.
+        let refname = format!("refs/heads/{}", branch);
+        let mut reference = self.repo.find_reference(&refname)?;
+        reference.set_target(new_head, "git-sync: apply planned changes")?;
+
+        Ok(())
+    }
+
+    /// The working-tree-relative paths that differ between `old_tree` and the tree being
+    /// applied (either `merged_index`'s tree, or `new_tree` when there is no merge).
+    fn paths_between(
+        &self,
+        old_tree: Oid,
+        merged_index: &mut Option<git2::Index>,
+        new_tree: &git2::Tree<'_>,
+    ) -> Result<Vec<PathBuf>> {
+        let old = self.repo.find_tree(old_tree)?;
+
+        let diff = match merged_index.as_mut() {
+            Some(index) => self
+                .repo
+                .diff_tree_to_index(Some(&old), Some(index), None)?,
+            None => self
+                .repo
+                .diff_tree_to_tree(Some(&old), Some(new_tree), None)?,
+        };
+
+        let mut paths = Vec::new();
+        for delta in diff.deltas() {
+            for path in [delta.old_file().path(), delta.new_file().path()]
+                .into_iter()
+                .flatten()
+            {
+                let path = self._repo_path.join(path);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+
+        Ok(paths)
+    }
+
     /// Perform a fast-forward merge
     pub fn fast_forward_merge(&self) -> Result<()> {
         info!("Performing fast-forward merge");
 
-        let branch_name = self.get_current_branch()?;
-        let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = local_branch.upstream()?;
-
-        let upstream_oid = upstream
-            .get()
-            .target()
+        let snap = self.snapshot()?;
+        let upstream_oid = snap
+            .upstream_oid
             .ok_or_else(|| SyncError::Other("Could not get upstream OID".to_string()))?;
 
-        // Fast-forward by moving the reference
-        let mut reference = self.repo.head()?;
-        reference.set_target(upstream_oid, "fast-forward merge")?;
-
-        // Checkout the new HEAD to update working directory
-        let object = self.repo.find_object(upstream_oid, None)?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force(); // Force update working directory files
-        self.repo
-            .checkout_tree(&object, Some(&mut checkout_builder))?;
-
-        // Update HEAD to point to the new commit
-        self.repo.set_head(&format!("refs/heads/{}", branch_name))?;
+        self.apply(&snap, upstream_oid)?;
 
         info!("Fast-forward merge completed - working tree updated");
         Ok(())
@@ -584,72 +1229,39 @@ impl RepositorySynchronizer {
     pub fn rebase(&self) -> Result<()> {
         info!("Performing rebase");
 
-        let branch_name = self.get_current_branch()?;
-        let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = local_branch.upstream()?;
+        let snap = self.snapshot()?;
 
-        let upstream_commit = upstream.get().peel_to_commit()?;
-        let local_commit = local_branch.get().peel_to_commit()?;
-
-        // Find merge base
-        let merge_base = self
-            .repo
-            .merge_base(local_commit.id(), upstream_commit.id())?;
-        let _merge_base_commit = self.repo.find_commit(merge_base)?;
-
-        // Create signature
-        let sig = self.repo.signature()?;
-
-        // Get annotated commits from references
-        let local_annotated = self
-            .repo
-            .reference_to_annotated_commit(local_branch.get())?;
-        let upstream_annotated = self.repo.reference_to_annotated_commit(upstream.get())?;
-
-        // Start rebase
-        let mut rebase = self.repo.rebase(
-            Some(&local_annotated),
-            Some(&upstream_annotated),
-            None,
-            None,
-        )?;
-
-        // Process each commit
-        while let Some(operation) = rebase.next() {
-            let _operation = operation?;
-
-            // Check if we can continue
-            if self.repo.index()?.has_conflicts() {
-                warn!("Conflicts detected during rebase");
-                rebase.abort()?;
-
-                // If conflict_branch is enabled, create a fallback branch
+        match self.plan_rebase(&snap)? {
+            RebaseOutcome::UpToDate => {
+                debug!("Nothing to rebase");
+                Ok(())
+            }
+            RebaseOutcome::Rebased { new_head } => {
+                self.apply(&snap, new_head)?;
+                info!("Rebase completed successfully - working tree updated");
+                Ok(())
+            }
+            RebaseOutcome::Unsupported { reason } => {
+                // Deliberately not routed through the conflict-branch fallback: the range
+                // would be just as unreplayable on the way back, leaving the repository
+                // stuck on the fallback branch forever.
+                Err(SyncError::ManualInterventionRequired { reason })
+            }
+            RebaseOutcome::Conflicted { paths } => {
+                // Nothing was written, so there is no rebase to abort and no debris to clean
+                // up — we know about the conflict before having touched anything.
                 if self.config.conflict_branch {
                     return self.handle_conflict_with_fallback();
                 }
 
-                return Err(SyncError::ManualInterventionRequired {
-                    reason: "Rebase conflicts detected. Please resolve manually.".to_string(),
-                });
+                Err(SyncError::ManualInterventionRequired {
+                    reason: format!(
+                        "Rebase conflicts detected in {}. Please resolve manually.",
+                        paths.join(", ")
+                    ),
+                })
             }
-
-            // Continue with the rebase
-            rebase.commit(None, &sig, None)?;
         }
-
-        // Finish the rebase
-        rebase.finish(Some(&sig))?;
-
-        // Ensure working tree is properly updated after rebase
-        let head = self.repo.head()?;
-        let head_commit = head.peel_to_commit()?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo
-            .checkout_tree(head_commit.as_object(), Some(&mut checkout_builder))?;
-
-        info!("Rebase completed successfully - working tree updated");
-        Ok(())
     }
 
     /// Detect the repository's default branch
@@ -735,16 +1347,12 @@ impl RepositorySynchronizer {
             .branch(&branch_name, &head_commit, false)
             .map_err(|e| SyncError::Other(format!("Failed to create fallback branch: {}", e)))?;
 
-        // Checkout the new branch
+        // Switch to it. No checkout is needed or wanted: the branch was just created at the
+        // current HEAD, so the working tree already matches it exactly. A checkout here can
+        // only destroy uncommitted work — which is precisely what we are switching branches
+        // in order to preserve.
         let refname = format!("refs/heads/{}", branch_name);
         self.repo.set_head(&refname)?;
-
-        // Update working directory
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo
-            .checkout_head(Some(&mut checkout_builder))
-            .map_err(|e| SyncError::Other(format!("Failed to checkout fallback branch: {}", e)))?;
 
         info!("Switched to fallback branch: {}", branch_name);
         Ok(branch_name)
@@ -875,10 +1483,8 @@ impl RepositorySynchronizer {
         let (ahead, _) = self.repo.graph_ahead_behind(current_oid, merge_base)?;
         let has_commits_to_rebase = ahead > 0;
 
-        // Checkout target branch
         let target_ref = format!("refs/heads/{}", target_branch);
 
-        // First, make sure local target branch exists and is up to date
         let remote_target_ref =
             format!("refs/remotes/{}/{}", self.config.remote_name, target_branch);
         let remote_target = self.repo.find_reference(&remote_target_ref)?;
@@ -886,79 +1492,56 @@ impl RepositorySynchronizer {
             .target()
             .ok_or_else(|| SyncError::Other("Remote target has no OID".to_string()))?;
 
-        // Update or create local target branch
-        if self.repo.find_reference(&target_ref).is_ok() {
-            // Update existing branch
-            self.repo.reference(
-                &target_ref,
-                remote_target_oid,
-                true,
-                "git-sync: updating target branch before return",
-            )?;
-        } else {
-            // Create local tracking branch
-            let remote_commit = self.repo.find_commit(remote_target_oid)?;
-            self.repo.branch(&target_branch, &remote_commit, false)?;
-        }
+        // Freeze the working tree before deciding anything, so an edit landing mid-return
+        // is detected rather than overwritten.
+        let snap = self.snapshot()?.with_upstream(remote_target_oid);
 
-        // Checkout target branch
-        self.repo.set_head(&target_ref)?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo.checkout_head(Some(&mut checkout_builder))?;
-
-        if has_commits_to_rebase {
+        // Work out the commit the target branch should end up at, entirely in memory. If
+        // this yields a conflict, nothing has been written and we simply stay put.
+        let new_target_head = if has_commits_to_rebase {
             info!(
                 "Rebasing {} commits from {} onto {}",
                 ahead, current_branch, target_branch
             );
 
-            // We need to rebase our commits from the fallback branch onto target
-            // Get the commits from the fallback branch
-            let fallback_ref = format!("refs/heads/{}", current_branch);
-            let fallback_reference = self.repo.find_reference(&fallback_ref)?;
-            let fallback_annotated = self
-                .repo
-                .reference_to_annotated_commit(&fallback_reference)?;
-
-            let target_reference = self.repo.find_reference(&target_ref)?;
-            let target_annotated = self.repo.reference_to_annotated_commit(&target_reference)?;
-
-            let sig = self.repo.signature()?;
-
-            // Start rebase
-            let mut rebase = self.repo.rebase(
-                Some(&fallback_annotated),
-                Some(&target_annotated),
-                None,
-                None,
-            )?;
-
-            // Process each commit
-            while let Some(operation) = rebase.next() {
-                let _operation = operation?;
-
-                if self.repo.index()?.has_conflicts() {
-                    warn!("Conflicts during rebase back to target, aborting");
-                    rebase.abort()?;
-                    // Switch back to fallback branch
-                    self.repo.set_head(&fallback_ref)?;
-                    self.repo.checkout_head(Some(&mut checkout_builder))?;
+            match self.plan_rebase(&snap)? {
+                RebaseOutcome::Rebased { new_head } => new_head,
+                RebaseOutcome::UpToDate => remote_target_oid,
+                RebaseOutcome::Unsupported { reason } => {
+                    warn!(
+                        "Cannot replay onto {} ({}); staying on the fallback branch",
+                        target_branch, reason
+                    );
                     self.fallback_state.last_checked_target_oid = Some(target_oid);
                     return Ok(false);
                 }
-
-                rebase.commit(None, &sig, None)?;
+                RebaseOutcome::Conflicted { paths } => {
+                    warn!(
+                        "Conflicts rebasing back onto {} ({:?}); staying on the fallback branch",
+                        target_branch, paths
+                    );
+                    // Nothing to abort or restore — the replay never left the object
+                    // database, and HEAD never moved.
+                    self.fallback_state.last_checked_target_oid = Some(target_oid);
+                    return Ok(false);
+                }
             }
+        } else {
+            remote_target_oid
+        };
 
-            rebase.finish(Some(&sig))?;
-
-            // Update working tree
-            let head = self.repo.head()?;
-            let head_commit = head.peel_to_commit()?;
-            self.repo
-                .checkout_tree(head_commit.as_object(), Some(&mut checkout_builder))?;
+        // Make sure the local target branch exists before we point HEAD at it.
+        if self.repo.find_reference(&target_ref).is_err() {
+            let remote_commit = self.repo.find_commit(remote_target_oid)?;
+            self.repo.branch(&target_branch, &remote_commit, false)?;
         }
+
+        // One checked write to the working tree, moving the target branch (not the fallback
+        // branch we are standing on) to the replayed tip.
+        self.apply_to_branch(&snap, &target_branch, new_target_head)?;
+
+        // Now that the working tree matches the target branch, stand on it.
+        self.repo.set_head(&target_ref)?;
 
         // Clear fallback state
         self.fallback_state.last_checked_target_oid = None;
@@ -1327,11 +1910,10 @@ impl RepositorySynchronizer {
             }
         }
 
-        // Checkout target branch.
-        let object = self.repo.find_object(merge_commit_oid, None)?;
-        let mut co = git2::build::CheckoutBuilder::new();
-        co.force();
-        self.repo.checkout_tree(&object, Some(&mut co))?;
+        // Switch to the target branch. It now points at the merge commit we just made on
+        // the fallback branch, which is also HEAD, so the working tree already matches it —
+        // no checkout is needed, and a forced one would discard anything the user edited
+        // while resolving.
         self.repo.set_head(&target_ref_name)?;
 
         // Delete fallback branch (best-effort).
@@ -1479,7 +2061,9 @@ impl RepositorySynchronizer {
             }
         }
 
-        // Checkout the target branch.
+        // Check out the target branch. `force()` is deliberate here and is the only place it
+        // survives: this method backs the UI's "discard my changes and go back", so
+        // overwriting local edits is exactly what the user asked for.
         let object = self.repo.find_object(remote_oid, None)?;
         let mut co = git2::build::CheckoutBuilder::new();
         co.force();
@@ -1555,6 +2139,35 @@ impl RepositorySynchronizer {
 
     /// Main sync operation
     pub fn sync(&mut self, check_only: bool) -> Result<()> {
+        // A `WorktreeBusy` result means a file was saved while we were computing what to do,
+        // so nothing was applied. Re-plan against the new content instead of waiting for the
+        // next scheduled cycle — the second attempt also re-runs `auto_commit`, so the edit
+        // that caused the retry gets committed rather than merely re-read.
+        //
+        // If the user is saving continuously we eventually give up and return `WorktreeBusy`,
+        // which `SyncScheduler` retries with backoff. Either way nothing is left behind.
+        for attempt in 1..=Self::SYNC_ATTEMPTS {
+            match self.sync_once(check_only) {
+                Err(SyncError::WorktreeBusy) if attempt < Self::SYNC_ATTEMPTS => {
+                    debug!(
+                        "Working tree changed mid-sync; re-planning (attempt {}/{})",
+                        attempt + 1,
+                        Self::SYNC_ATTEMPTS
+                    );
+                }
+                other => return other,
+            }
+        }
+
+        warn!("Working tree kept changing during sync; will retry later");
+        Err(SyncError::WorktreeBusy)
+    }
+
+    /// How many times a single sync will re-plan around concurrent edits before deferring
+    /// to the scheduler's backoff.
+    const SYNC_ATTEMPTS: u32 = 3;
+
+    fn sync_once(&mut self, check_only: bool) -> Result<()> {
         info!("Starting sync operation (check_only: {})", check_only);
 
         // Check repository state
@@ -1667,6 +2280,65 @@ impl RepositorySynchronizer {
 
         info!("Sync completed successfully");
         Ok(())
+    }
+
+    /// Clear a leftover in-progress rebase/merge/cherry-pick so syncing can resume.
+    ///
+    /// Older versions of git-sync ran rebases on disk and could die partway through, leaving
+    /// `.git/rebase-merge/` behind and HEAD detached. Every later sync then failed with
+    /// [`SyncError::UnsafeRepositoryState`] forever. The in-memory rebase can no longer
+    /// create that state, but repositories wedged by an earlier version need a way out.
+    ///
+    /// This is deliberately **not** called automatically from `sync()`: the same state is
+    /// what a user's own `git rebase -i` looks like, and silently destroying their in-flight
+    /// work would be far worse than refusing to sync. It only runs when explicitly asked for.
+    ///
+    /// Refuses when the index has conflicts, since those represent a resolution someone may
+    /// be partway through — use the conflict-resolution flow for that instead.
+    pub fn recover_interrupted_state(&self) -> Result<bool> {
+        let state = self.repo.state();
+        if state == git2::RepositoryState::Clean {
+            debug!("Nothing to recover; repository state is clean");
+            return Ok(false);
+        }
+
+        if self.repo.index()?.has_conflicts() {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "The index has unresolved conflicts. Resolve or discard them first."
+                    .to_string(),
+            });
+        }
+
+        info!("Recovering from interrupted repository state: {:?}", state);
+
+        // For a rebase, reopening it lets libgit2 restore the original HEAD and branch, which
+        // `cleanup_state` on its own would not do.
+        if matches!(
+            state,
+            git2::RepositoryState::Rebase
+                | git2::RepositoryState::RebaseInteractive
+                | git2::RepositoryState::RebaseMerge
+        ) {
+            match self.repo.open_rebase(None) {
+                Ok(mut rebase) => {
+                    rebase.abort()?;
+                    info!("Aborted the interrupted rebase");
+                    return Ok(true);
+                }
+                Err(e) => {
+                    // The rebase state can be too damaged to reopen (e.g. a partially written
+                    // todo list). Fall through to the blunt cleanup below.
+                    warn!(
+                        "Could not reopen the interrupted rebase ({}); clearing state",
+                        e
+                    );
+                }
+            }
+        }
+
+        self.repo.cleanup_state()?;
+        info!("Cleared interrupted repository state");
+        Ok(true)
     }
 
     /// Returns true when HEAD points at an unborn branch (no commit yet).
