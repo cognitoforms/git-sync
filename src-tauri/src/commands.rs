@@ -50,6 +50,25 @@ pub fn validate_repo_path(path: String) -> bool {
     std::path::Path::new(&path).join(".git").exists()
 }
 
+/// Clear a leftover in-progress rebase/merge left behind by an interrupted git operation,
+/// so syncing can resume.
+///
+/// Only ever invoked from an explicit button: the same repository state is what the user's
+/// own `git rebase -i` looks like, so this must never run on its own.
+///
+/// Returns true when something was actually cleared.
+#[tauri::command]
+#[specta::specta]
+pub async fn recover_repo_state(path: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        git_sync_lib::RepositorySynchronizer::new(&path, git_sync_lib::SyncConfig::default())
+            .and_then(|syncer| syncer.recover_interrupted_state())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {

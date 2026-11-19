@@ -18,6 +18,7 @@ export const commands = {
 	resolveConflict: (index: number, strategy: ConflictResolutionStrategyPayload) => typedError<null, string>(__TAURI_INVOKE("resolve_conflict", { index, strategy })),
 	getConflictFilesContent: (index: number) => typedError<ConflictFileContentPayload[], string>(__TAURI_INVOKE("get_conflict_files_content", { index })),
 	completeConflictMerge: (index: number, resolved: ResolvedFilePayload[]) => typedError<null, string>(__TAURI_INVOKE("complete_conflict_merge", { index, resolved })),
+	recoverRepoState: (path: string) => typedError<boolean, string>(__TAURI_INVOKE("recover_repo_state", { path })),
 };
 
 /** Events */
@@ -95,7 +96,7 @@ export type ResolvedFilePayload = { type: "written"; path: string; content: stri
 
 export type StatusUpdateEvent = AppStatus;
 
-export type SyncErrorPayload = { category: "auth"; message: string } | { category: "network"; message: string } | { category: "conflict"; message: string } | { category: "conflict_branch"; branch: string; message: string } | { category: "config"; message: string } | { category: "state"; message: string } | { category: "unknown"; message: string };
+export type SyncErrorPayload = { category: "auth"; message: string } | { category: "network"; message: string } | { category: "conflict"; message: string } | { category: "conflict_branch"; branch: string; message: string } | { category: "config"; message: string } | { category: "state"; message: string } | { category: "transient"; message: string } | { category: "unknown"; message: string };
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

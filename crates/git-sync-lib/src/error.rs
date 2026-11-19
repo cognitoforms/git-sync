@@ -23,6 +23,12 @@ pub enum SyncError {
     #[error("Manual intervention required: {reason}")]
     ManualInterventionRequired { reason: String },
 
+    /// The working tree changed while a sync was being computed, so the planned
+    /// changes were not applied. Nothing was modified; retrying picks up the new
+    /// content.
+    #[error("Working tree changed during sync; nothing was applied")]
+    WorktreeBusy,
+
     #[error("Network error: {0}")]
     NetworkError(String),
 
@@ -60,6 +66,7 @@ impl SyncError {
         match self {
             SyncError::AuthenticationFailed { .. } => "auth",
             SyncError::NetworkError(_) => "network",
+            SyncError::WorktreeBusy => "transient",
             SyncError::ManualInterventionRequired { .. } | SyncError::HookRejected { .. } => {
                 "conflict"
             }
@@ -83,6 +90,7 @@ impl SyncError {
             SyncError::RemoteBranchNotFound { .. } => 2,
             SyncError::BranchNotConfigured { .. } => 1,
             SyncError::ManualInterventionRequired { .. } => 1,
+            SyncError::WorktreeBusy => 3,
             SyncError::NetworkError(_) => 3,
             SyncError::AuthenticationFailed { .. } => 3,
             SyncError::GitCommandFailed { .. } => 2,

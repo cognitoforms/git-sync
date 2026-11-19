@@ -1,5 +1,6 @@
 import { useRef, useEffect, useState } from "react";
 import { ArrowsClockwise, GearSix, X } from "@phosphor-icons/react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { formatLastSync, commands, events } from "@/api";
 import type { FrontendLogEntry, RepoStatus } from "@/bindings";
@@ -12,7 +13,9 @@ const ERROR_HINTS: Record<string, string> = {
 	network: "Check your network connection and try again.",
 	config: "Review the repository settings (remote, branch).",
 	state:
-		"The repository is in an intermediate Git state. It may resolve automatically.",
+		"The repository is mid-rebase or mid-merge. If that's your own in-progress work, finish or abort it in git; otherwise clear it below.",
+	transient:
+		"Files kept changing while syncing. Nothing was left half-applied; it will retry shortly.",
 };
 
 const LOG_CAP = 200;
@@ -36,6 +39,7 @@ export default function RepoDetailSidebar({
 }: Props) {
 	const logEndRef = useRef<HTMLDivElement>(null);
 	const [logs, setLogs] = useState<FrontendLogEntry[]>([]);
+	const [recovering, setRecovering] = useState(false);
 
 	// Load history once per repo path, then append live entries.
 	useEffect(() => {
@@ -69,6 +73,32 @@ export default function RepoDetailSidebar({
 	const isConflictCategory =
 		status?.error?.category === "conflict" ||
 		status?.error?.category === "conflict_branch";
+
+	// A leftover rebase/merge from an interrupted git operation. Clearing it is offered as
+	// an explicit action rather than done automatically, because the same state is what the
+	// user's own in-progress `git rebase` looks like.
+	const isInterruptedState = status?.error?.category === "state";
+
+	async function handleRecover() {
+		setRecovering(true);
+		try {
+			// `recoverRepoState` returns a Result union, not a bare boolean — checking the
+			// object itself would be truthy for both `Ok(false)` and `Err`.
+			const result = await commands.recoverRepoState(config.repo_path);
+			if (result.status === "error") {
+				toast.error(result.error || "Could not clear the git state");
+			} else if (result.data) {
+				toast.success("Cleared the interrupted git operation");
+				onSync();
+			} else {
+				toast.info("Nothing to clear — the repository state is already clean");
+			}
+		} catch (e) {
+			toast.error(typeof e === "string" ? e : "Could not clear the git state");
+		} finally {
+			setRecovering(false);
+		}
+	}
 
 	return (
 		<div className="bg-background border-border flex h-full w-full flex-col border-l [box-shadow:-4px_0_16px_rgb(0_0_0_/_0.08)]">
@@ -126,6 +156,18 @@ export default function RepoDetailSidebar({
 									<div className="text-red-500/80 italic dark:text-red-400/70">
 										{ERROR_HINTS[status.error.category]}
 									</div>
+								)}
+								{isInterruptedState && (
+									<Button
+										variant="outline"
+										size="sm"
+										className="mt-1 w-full"
+										disabled={recovering}
+										onClick={handleRecover}
+										title="Abort the leftover rebase or merge so syncing can resume. Refuses to run if there are unresolved conflicts."
+									>
+										{recovering ? "Clearing…" : "Clear interrupted git state"}
+									</Button>
 								)}
 							</div>
 						) : null}

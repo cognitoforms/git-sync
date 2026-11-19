@@ -44,6 +44,7 @@ mod tests {
                 commands::resolve_conflict,
                 commands::get_conflict_files_content,
                 commands::complete_conflict_merge,
+                commands::recover_repo_state,
             ])
             .events(collect_events![StatusUpdateEvent, LogEntryEvent]);
 
@@ -123,6 +124,7 @@ pub fn run() {
             commands::resolve_conflict,
             commands::get_conflict_files_content,
             commands::complete_conflict_merge,
+            commands::recover_repo_state,
         ])
         .events(collect_events![StatusUpdateEvent, LogEntryEvent]);
 
@@ -298,16 +300,22 @@ pub fn run() {
 
 /// Returns a short string key identifying the current error category, used to
 /// detect transitions into a new error state so we don't re-notify on every tick.
+///
+/// `None` means "nothing worth notifying about". Transient errors map to `None`
+/// deliberately: the next cycle retries on its own, so a desktop notification would be
+/// noise, and leaving the previous key cleared means a genuine error that follows one
+/// still notifies.
 fn error_key(error: &Option<SyncErrorPayload>) -> Option<String> {
-    error.as_ref().map(|e| match e {
-        SyncErrorPayload::Auth { .. } => "auth".to_string(),
-        SyncErrorPayload::Network { .. } => "network".to_string(),
-        SyncErrorPayload::Conflict { .. } => "conflict".to_string(),
-        SyncErrorPayload::ConflictBranch { .. } => "conflict_branch".to_string(),
-        SyncErrorPayload::Config { .. } => "config".to_string(),
-        SyncErrorPayload::State { .. } => "state".to_string(),
-        SyncErrorPayload::Unknown { .. } => "unknown".to_string(),
-    })
+    match error.as_ref()? {
+        SyncErrorPayload::Auth { .. } => Some("auth".to_string()),
+        SyncErrorPayload::Network { .. } => Some("network".to_string()),
+        SyncErrorPayload::Conflict { .. } => Some("conflict".to_string()),
+        SyncErrorPayload::ConflictBranch { .. } => Some("conflict_branch".to_string()),
+        SyncErrorPayload::Config { .. } => Some("config".to_string()),
+        SyncErrorPayload::State { .. } => Some("state".to_string()),
+        SyncErrorPayload::Transient { .. } => None,
+        SyncErrorPayload::Unknown { .. } => Some("unknown".to_string()),
+    }
 }
 
 /// Builds the notification title and body for a repository error.
@@ -341,6 +349,11 @@ fn notification_text(repo_path: &str, error: &SyncErrorPayload) -> (String, Stri
             format!("{}: Repository needs attention", repo_name),
             message.clone(),
         ),
+        // Not reached while `error_key` filters transients out, but kept honest so the
+        // wording stays right if notification policy changes.
+        SyncErrorPayload::Transient { message } => {
+            (format!("{}: Sync retrying", repo_name), message.clone())
+        }
         SyncErrorPayload::Unknown { message } => {
             (format!("{}: Sync error", repo_name), message.clone())
         }

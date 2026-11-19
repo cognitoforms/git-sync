@@ -2,7 +2,7 @@ mod event_filter;
 
 use self::event_filter::EventFilter;
 use crate::error::{Result, SyncError, SyncErrorSummary};
-use crate::sync::{RepositoryState, RepositorySynchronizer, SyncConfig, SyncState};
+use crate::sync::{RepositoryState, RepositorySynchronizer, SelfWriteLog, SyncConfig, SyncState};
 use async_channel::{Receiver, Sender};
 use futures::channel::oneshot;
 use futures::FutureExt;
@@ -65,6 +65,7 @@ pub struct WatchStatusSnapshot {
 // Internal state (lives on the watch() async stack — no Arc, no locks)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct WatchState {
     is_suspended: bool,
     is_syncing: bool,
@@ -76,20 +77,6 @@ struct WatchState {
     /// merge conflict, hook rejection). Auto-syncing is paused until the user
     /// explicitly requests a sync via `WatchCmd::SyncNow`.
     paused_for_manual_error: bool,
-}
-
-impl Default for WatchState {
-    fn default() -> Self {
-        Self {
-            is_suspended: false,
-            is_syncing: false,
-            last_successful_sync_unix_secs: 0,
-            last_error: None,
-            last_sync_state: None,
-            last_repo_state: None,
-            paused_for_manual_error: false,
-        }
-    }
 }
 
 impl WatchState {
@@ -174,11 +161,25 @@ impl WatchHandle {
 struct FileEventHandler {
     repo_path: PathBuf,
     tx: Sender<Event>,
+    /// Paths our own checkouts wrote, so we don't mistake them for user edits.
+    self_writes: SelfWriteLog,
+    /// How long after a checkout its own events are still attributed to us.
+    self_write_window: Duration,
 }
 
 impl FileEventHandler {
-    fn new(repo_path: PathBuf, tx: Sender<Event>) -> Self {
-        Self { repo_path, tx }
+    fn new(
+        repo_path: PathBuf,
+        tx: Sender<Event>,
+        self_writes: SelfWriteLog,
+        self_write_window: Duration,
+    ) -> Self {
+        Self {
+            repo_path,
+            tx,
+            self_writes,
+            self_write_window,
+        }
     }
 
     fn handle_event(&self, res: std::result::Result<Event, notify::Error>) {
@@ -205,7 +206,28 @@ impl FileEventHandler {
     }
 
     fn should_process_event(&self, event: &Event) -> bool {
-        EventFilter::should_process_event(&self.repo_path, event)
+        if !EventFilter::should_process_event(&self.repo_path, event) {
+            return false;
+        }
+
+        // A sync writes working-tree files, and those writes generate events just like a
+        // user's save would. Without this check every sync that changes anything queues
+        // another sync, which changes nothing but queues another, indefinitely.
+        //
+        // Only drop the event when *every* path in it is one we wrote: a batched event that
+        // also mentions a file we didn't touch is a real change.
+        let all_ours = !event.paths.is_empty()
+            && event
+                .paths
+                .iter()
+                .all(|p| self.self_writes.wrote_recently(p, self.self_write_window));
+
+        if all_ours {
+            debug!("Ignoring event for paths git-sync just wrote itself");
+            return false;
+        }
+
+        true
     }
 }
 
@@ -232,6 +254,9 @@ pub struct WatchManager {
     update_rx: Receiver<WatchStatusSnapshot>,
     cmd_tx: Sender<WatchCmd>,
     cmd_rx: Receiver<WatchCmd>,
+    /// Shared with every synchronizer this manager creates, so the file watcher can tell
+    /// our own checkouts apart from the user's edits.
+    self_writes: SelfWriteLog,
 }
 
 impl WatchManager {
@@ -255,6 +280,7 @@ impl WatchManager {
             update_rx,
             cmd_tx,
             cmd_rx,
+            self_writes: SelfWriteLog::default(),
         }
     }
 
@@ -299,7 +325,15 @@ impl WatchManager {
 
     fn setup_watcher(&self, tx: Sender<Event>) -> Result<RecommendedWatcher> {
         let repo_path_clone = PathBuf::from(&self.repo_path);
-        let handler = FileEventHandler::new(repo_path_clone, tx);
+        // Give a checkout's events a couple of debounce windows to arrive and be discarded
+        // before we start treating writes to those paths as the user's again.
+        let self_write_window = Duration::from_millis(self.watch_config.debounce_ms * 2);
+        let handler = FileEventHandler::new(
+            repo_path_clone,
+            tx,
+            self.self_writes.clone(),
+            self_write_window,
+        );
 
         let mut watcher = RecommendedWatcher::new(
             move |res| handler.handle_event(res),
@@ -369,7 +403,7 @@ impl WatchManager {
                 },
                 _ = delay_fut => {
                     let now = Instant::now();
-                    if next_periodic_at.map_or(false, |t| now >= t) {
+                    if next_periodic_at.is_some_and(|t| now >= t) {
                         next_periodic_at = periodic_duration.map(|d| now + d);
                         sync_state.request_sync_now();
                     }
@@ -452,13 +486,15 @@ impl WatchManager {
         } else {
             let repo_path = self.repo_path.clone();
             let sync_config = self.sync_config.clone();
+            let self_writes = self.self_writes.clone();
 
             let (tx, rx) = oneshot::channel::<SyncOutcome>();
 
             std::thread::spawn(move || {
                 let outcome = (|| {
                     let mut synchronizer =
-                        RepositorySynchronizer::new_with_detected_branch(&repo_path, sync_config)?;
+                        RepositorySynchronizer::new_with_detected_branch(&repo_path, sync_config)?
+                            .with_self_write_log(self_writes);
                     // If we're on a conflict fallback branch, skip the sync
                     // entirely and surface it as an error so the UI warning
                     // stays visible. When the user resolves the conflict and
@@ -721,9 +757,12 @@ impl SyncScheduler {
             SyncError::NoRemoteConfigured { .. }
             | SyncError::RemoteBranchNotFound { .. }
             | SyncError::NotARepository { .. } => Self::RETRY_DELAY_CONFIG,
-            SyncError::DetachedHead | SyncError::UnsafeRepositoryState { .. } => {
-                Self::RETRY_DELAY_STATE
-            }
+            SyncError::DetachedHead => Self::RETRY_DELAY_STATE,
+            // An in-progress rebase/merge is almost always the user driving git
+            // themselves; git-sync no longer creates that state on its own. Keep
+            // retrying (so we resume automatically once they finish) but slowly,
+            // rather than spinning every RETRY_DELAY_STATE.
+            SyncError::UnsafeRepositoryState { .. } => Self::RETRY_DELAY_MANUAL,
             _ => {
                 let delay = self.retry_backoff;
                 self.retry_backoff = self

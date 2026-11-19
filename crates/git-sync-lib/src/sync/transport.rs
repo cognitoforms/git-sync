@@ -15,6 +15,50 @@ fn git_command() -> Command {
     cmd
 }
 
+fn sanitize_email_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// The identity to commit as when neither the repository nor the global git config
+/// provides `user.name` / `user.email`.
+///
+/// Shared with the in-memory commit path in `sync.rs` so a commit records the same author
+/// regardless of which path created it.
+pub(crate) fn fallback_commit_identity() -> (String, String) {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "git-sync-rs".to_string());
+    let hostname = hostname::get()
+        .ok()
+        .map(|h| h.to_string_lossy().to_string())
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "localhost".to_string());
+
+    let local = sanitize_email_component(&user);
+    let domain = sanitize_email_component(&hostname);
+    let local = if local.is_empty() {
+        "git-sync-rs".to_string()
+    } else {
+        local
+    };
+    let domain = if domain.is_empty() {
+        "localhost".to_string()
+    } else {
+        domain
+    };
+
+    ("git-sync-rs".to_string(), format!("{local}@{domain}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitOutcome {
     Created,
@@ -65,45 +109,6 @@ impl CommandGitTransport {
             || lower.contains("unable to auto-detect email address")
             || lower.contains("empty ident name")
             || lower.contains("empty ident email")
-    }
-
-    fn sanitize_email_component(value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        for ch in value.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
-                out.push(ch.to_ascii_lowercase());
-            } else {
-                out.push('-');
-            }
-        }
-        out.trim_matches('-').to_string()
-    }
-
-    fn fallback_commit_identity() -> (String, String) {
-        let user = std::env::var("USER")
-            .ok()
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "git-sync-rs".to_string());
-        let hostname = hostname::get()
-            .ok()
-            .map(|h| h.to_string_lossy().to_string())
-            .filter(|h| !h.trim().is_empty())
-            .unwrap_or_else(|| "localhost".to_string());
-
-        let local = Self::sanitize_email_component(&user);
-        let domain = Self::sanitize_email_component(&hostname);
-        let local = if local.is_empty() {
-            "git-sync-rs".to_string()
-        } else {
-            local
-        };
-        let domain = if domain.is_empty() {
-            "localhost".to_string()
-        } else {
-            domain
-        };
-
-        ("git-sync-rs".to_string(), format!("{local}@{domain}"))
     }
 
     fn parse_commit_output(output: &Output) -> std::result::Result<CommitOutcome, String> {
@@ -259,7 +264,7 @@ impl GitTransport for CommandGitTransport {
             Ok(outcome) => Ok(outcome),
             Err(combined) => {
                 if Self::is_missing_identity_error(&combined) {
-                    let (name, email) = Self::fallback_commit_identity();
+                    let (name, email) = fallback_commit_identity();
                     let retry = self
                         .run_commit_command(repo_path, message, skip_hooks, Some((&name, &email)))
                         .map_err(|e| {
@@ -405,7 +410,7 @@ mod tests {
         std::env::remove_var("GIT_COMMITTER_EMAIL");
 
         let transport = CommandGitTransport;
-        let expected_identity = CommandGitTransport::fallback_commit_identity();
+        let expected_identity = fallback_commit_identity();
         let result = transport
             .commit(&repo_path, "auto commit message", false)
             .expect("commit should succeed with fallback identity");

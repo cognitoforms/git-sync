@@ -16,6 +16,9 @@ pnpm tauri dev
 # Production build
 pnpm tauri build
 
+# One-off pre-release installer (see scripts/build-prerelease.mjs)
+pnpm prerelease
+
 # Frontend typecheck
 pnpm exec tsc --noEmit
 ```
@@ -23,8 +26,12 @@ pnpm exec tsc --noEmit
 ### Workspace
 
 ```bash
-# Tests (minimal coverage — only git-sync-lib has a placeholder test)
+# Tests (all in git-sync-lib: tests/merge.rs covers conflict resolution,
+# tests/rebase.rs covers the in-memory rebase / fast-forward safety invariants)
 cargo test
+
+# Just the sync-safety tests
+cargo test -p git-sync-lib --test rebase
 
 # Regenerate src/bindings.ts (tauri-specta) without starting the full app
 cargo test -p git-sync-tauri export_bindings
@@ -42,6 +49,19 @@ Two crates:
 - `src-tauri` — desktop app using Tauri v2 + React frontend (crate name: `git-sync-tauri`)
 
 Config file: `~/.config/Cognito Forms/Git Sync/desktop.toml`.
+
+### Versioning
+
+release-please owns the version and bumps it in `package.json`, `src-tauri/Cargo.toml`,
+`src-tauri/tauri.conf.json` and `Cargo.lock` together. Never bump those by hand.
+
+`scripts/build-prerelease.mjs` (`pnpm prerelease` / `just prerelease`) builds a throwaway
+installer versioned `<next patch>-<random>` — above the released version, below the next
+one, so the installed build is still offered real releases by the updater. It changes no
+files: the version and `createUpdaterArtifacts: false` go in through `tauri build --config`,
+which the CLI forwards to the build via `TAURI_CONFIG`. That covers the version the app
+reports (and so what the updater compares) and the installer name, but not the Windows
+file-properties string, which always comes from `CARGO_PKG_VERSION`.
 
 ---
 

@@ -70,6 +70,18 @@ This starts the Vite dev server and the Tauri app together with hot-reload.
 just build
 ```
 
+### Pre-release build
+
+```bash
+just prerelease
+```
+
+Builds a throwaway installer versioned `<next patch>-<random>`, e.g. `0.3.1-41287`. That
+sorts above the current release and below the next one, so it can be installed over a
+release and will still be offered the next real release by the updater. No files are
+modified — the version is passed to `tauri build --config`. These builds are not signed for
+the updater and are not meant to be published.
+
 ### Other commands
 
 ```bash
