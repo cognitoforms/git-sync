@@ -6,6 +6,10 @@ dev:
 build:
     pnpm tauri build
 
+# Build a one-off pre-release installer with a random version suffix
+prerelease *ARGS:
+    pnpm prerelease {{ARGS}}
+
 # Check Rust formatting
 fmt-check-rust:
     cargo fmt --all -- --check
